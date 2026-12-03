@@ -592,7 +592,48 @@ app.get('/api/analyze/config', (req, res) => {
   res.json({ provider: activeProvider() });
 });
 
-app.post('/api/analyze', h(async (req, res) => {
+// Daily cap on AI diagnoses. Guests can diagnose without an account, and every
+// diagnosis costs an AI call, so this bounds the bill. Counts live in memory
+// and reset at midnight UTC or when the server restarts.
+const GUEST_ANALYZE_DAILY = parseInt(process.env.GUEST_ANALYZE_DAILY || '5', 10);          // per visitor
+const USER_ANALYZE_DAILY = parseInt(process.env.USER_ANALYZE_DAILY || '30', 10);           // per account
+const GUEST_ANALYZE_GLOBAL_DAILY = parseInt(process.env.GUEST_ANALYZE_GLOBAL_DAILY || '500', 10); // all guests
+const analyzeUsage = { day: '', counts: new Map(), guestTotal: 0 };
+
+function clientIp(req) {
+  // Render sits behind Cloudflare, which sets this header itself.
+  const cf = req.headers['cf-connecting-ip'];
+  if (cf) return String(cf).trim();
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xff || req.socket.remoteAddress || 'unknown';
+}
+
+function analyzeLimit(req, res, next) {
+  const today = new Date().toISOString().slice(0, 10);
+  if (analyzeUsage.day !== today) {
+    analyzeUsage.day = today;
+    analyzeUsage.counts.clear();
+    analyzeUsage.guestTotal = 0;
+  }
+  const guest = !req.user;
+  const key = guest ? `ip:${clientIp(req)}` : `user:${req.user.id}`;
+  const cap = guest ? GUEST_ANALYZE_DAILY : USER_ANALYZE_DAILY;
+  const used = analyzeUsage.counts.get(key) || 0;
+  if (used >= cap || (guest && analyzeUsage.guestTotal >= GUEST_ANALYZE_GLOBAL_DAILY)) {
+    return res.status(429).json({
+      error: 'daily limit reached',
+      needAuth: guest,
+      message: guest
+        ? "You've used today's free diagnoses. Create a free account to keep going."
+        : "You've reached today's diagnosis limit. Please try again tomorrow.",
+    });
+  }
+  analyzeUsage.counts.set(key, used + 1);
+  if (guest) analyzeUsage.guestTotal += 1;
+  next();
+}
+
+app.post('/api/analyze', authOptional, analyzeLimit, h(async (req, res) => {
   const b = req.body || {};
   const category = b.category || 'General';
   const description = b.description || '';

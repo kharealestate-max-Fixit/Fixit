@@ -273,7 +273,7 @@ function StripeCardForm({publishableKey, amount, booking, selected, onSuccess, o
   );
 }
 
-function HomeownerTab({ws}) {
+function HomeownerTab({ws, user, requireAuth}) {
   const [step, setStep] = useState('capture');
   const [category, setCategory] = useState('');
   const [description, setDescription] = useState('');
@@ -289,15 +289,10 @@ function HomeownerTab({ws}) {
   const [cardNum, setCardNum] = useState('4242 4242 4242 4242');
   const [expiry, setExpiry] = useState('12/27');
   const [cvv, setCvv] = useState('···');
-  const [liveStats, setLiveStats] = useState(null);
+  const [notice, setNotice] = useState('');
 
   const cats = ['💧 Plumbing','⚡ Electrical','🔥 HVAC','🏠 Roofing','🪟 Windows','🪣 Flooring','🚪 Doors','🔧 General'];
   const sevColor = {Low:'var(--green)',Moderate:'var(--yellow)',High:'var(--accent)',Emergency:'var(--red)'};
-
-  // Fetch live stats
-  useEffect(()=>{
-    api('/api/stats').then(setLiveStats).catch(()=>{});
-  },[step]);
 
   // Is real Stripe checkout available?
   useEffect(()=>{
@@ -318,10 +313,18 @@ function HomeownerTab({ws}) {
 
   const analyze = async () => {
     if(!category && !description && !photo) return;
+    setNotice('');
     setLoading(true); setStep('analyzing'); setProgress(0);
     const iv = setInterval(()=>setProgress(p=>Math.min(p+9,90)),200);
     try {
       const r = await api('/api/analyze',{method:'POST',body:{category:category.replace(/^\S+ /,''), description, image:photo}});
+      if(!r || r.error) {
+        // Daily cap reached or the AI call failed: go back to the form and say why.
+        clearInterval(iv); setLoading(false); setStep('capture');
+        if(r && r.needAuth && !user) requireAuth({mode:'signup', reason:r.message});
+        else setNotice((r && (r.message||r.error)) || 'Something went wrong. Please try again.');
+        return;
+      }
       setAnalysis(r);
       clearInterval(iv); setProgress(100);
       setTimeout(async ()=>{
@@ -330,14 +333,27 @@ function HomeownerTab({ws}) {
         setContractors(r2.contractors||[]);
         setLoading(false); setStep('results');
       }, 500);
-    } catch(e) { clearInterval(iv); setLoading(false); setStep('capture'); }
+    } catch(e) { clearInterval(iv); setLoading(false); setStep('capture'); setNotice('Something went wrong. Please try again.'); }
   };
 
-  const book = async (contractor) => {
+  const doBook = async (contractor) => {
+    setNotice('');
     setSelected(contractor);
     const r = await api('/api/bookings',{method:'POST',body:{contractorId:contractor.id,category:category.replace(/^\S+ /,''),description,estPrice:contractor.base_price,scheduledAt:new Date(Date.now()+3600000).toISOString()}});
+    if(!r || !r.booking) { setNotice((r && r.error) || 'Could not create the booking. Please try again.'); return; }
     setBooking(r.booking);
     setStep('pay');
+  };
+
+  // Guests can browse, diagnose and compare. An account is only needed to book.
+  // After sign-up the booking continues where they left off.
+  const book = (contractor) => {
+    if(user) return doBook(contractor);
+    requireAuth({
+      mode:'signup', lockRole:true,
+      reason:'Create a free account to book '+contractor.business_name+'. Your diagnosis is saved.',
+      then:(u)=>{ if(u && u.role==='homeowner') doBook(contractor); },
+    });
   };
 
   const pay = async () => {
@@ -444,7 +460,8 @@ function HomeownerTab({ws}) {
           o.time&&e('span',null,'⏱ ',o.time))
       ))
     ),
-    e('h3',{style:{fontWeight:800,fontSize:17,marginBottom:12}},contractors.length,' Contractors Found'),
+    e('h3',{style:{fontWeight:800,fontSize:17,marginBottom:12}},contractors.length,contractors.length===1?' Contractor Found':' Contractors Found'),
+    notice && e('div',{style:{background:'rgba(239,68,68,.12)',color:'var(--red)',fontSize:12,padding:'9px 12px',borderRadius:8,marginBottom:12}},notice),
     contractors.map((c,i)=>
       e('div',{key:c.id,style:{...css.card,marginBottom:12,animation:`slideUp .3s ease ${i*.08}s both`}},
         e('div',{style:{display:'flex',gap:12,marginBottom:12}},
@@ -474,17 +491,9 @@ function HomeownerTab({ws}) {
   return e('div',null,
     e('h1',{style:{fontSize:28,fontWeight:800,letterSpacing:-.5,marginBottom:6,lineHeight:1.1}},
       'What needs ',e('span',{style:{color:'var(--accent)'}},'fixing?')),
-    e('p',{style:{color:'var(--muted)',fontSize:13,marginBottom:20}},'Real backend running · WebSocket ',ws.connected?e('span',{style:{color:'var(--green)'}},'●connected'):e('span',{style:{color:'var(--red)'}},'●offline')),
-
-    // Live stats
-    liveStats && e('div',{style:{display:'grid',gridTemplateColumns:'1fr 1fr 1fr',gap:8,marginBottom:20}},
-      ...Object.entries({Bookings:liveStats.bookings,Messages:liveStats.messages,'WS Live':liveStats.ws_connections}).map(([k,v])=>
-        e('div',{key:k,style:{...css.card,textAlign:'center',padding:12}},
-          e('div',{style:{fontWeight:800,fontSize:20,color:'var(--accent)'}},v),
-          e('div',{style:{fontSize:10,color:'var(--muted)'}},k)
-        )
-      )
-    ),
+    e('p',{style:{color:'var(--muted)',fontSize:13,marginBottom:20,lineHeight:1.5}},
+      'Snap a photo or describe the problem. Get a diagnosis and a price in seconds.',
+      user?'':' No account needed.'),
 
     e('label',{style:css.label},'Category'),
     e('div',{style:{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:8,marginBottom:16}},
@@ -508,8 +517,8 @@ function HomeownerTab({ws}) {
     e('label',{style:css.label},'Describe the issue'),
     e('textarea',{style:{...css.input,resize:'none',marginBottom:16,lineHeight:1.5},rows:3,placeholder:"E.g. 'Leaking pipe under kitchen sink, water pooling on floor'",value:description,onChange:ev=>setDescription(ev.target.value)}),
 
-    e('button',{style:{...css.btn(),width:'100%',opacity:(category||description||photo)?1:.4},onClick:analyze},'🤖 Analyze & Find Contractors →'),
-    e('p',{style:{textAlign:'center',fontSize:11,color:'var(--dim)',marginTop:10}},'Backend: ',API,' · PostgreSQL DB active')
+    notice && e('div',{style:{background:'rgba(239,68,68,.12)',color:'var(--red)',fontSize:12,padding:'9px 12px',borderRadius:8,marginBottom:12}},notice),
+    e('button',{style:{...css.btn(),width:'100%',opacity:(category||description||photo)?1:.4},onClick:analyze},'🤖 Analyze & Find Contractors →')
   );
 }
 
@@ -987,8 +996,10 @@ function getGeo() {
   });
 }
 
-function AuthScreen({onAuth}) {
-  const [mode, setMode] = useState('login');
+// Shown on demand (header buttons, Book Now, Chat, Alerts) as a full-screen
+// overlay, so whatever the guest was doing underneath is kept.
+function AuthScreen({onAuth, onClose, reason, lockRole, initialMode}) {
+  const [mode, setMode] = useState(initialMode||'login');
   const [role, setRole] = useState('homeowner');
   const [f, setF] = useState({email:'',password:'',firstName:'',lastName:'',businessName:'',specialties:'',basePrice:''});
   const [err, setErr] = useState('');
@@ -1023,12 +1034,14 @@ function AuthScreen({onAuth}) {
     e('input',{style:css.input,type,placeholder:ph,value:f[key],onChange:set(key),
       onKeyDown:ev=>ev.key==='Enter'&&submit()}));
 
-  return e('div',{style:{minHeight:'100vh',background:'var(--bg)',color:'var(--text)',fontFamily:"'DM Sans',system-ui,sans-serif",display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',padding:'20px'}},
+  return e('div',{style:{position:'fixed',inset:0,zIndex:50,overflowY:'auto',background:'var(--bg)',color:'var(--text)',fontFamily:"'DM Sans',system-ui,sans-serif"}},
+   e('div',{style:{minHeight:'100%',boxSizing:'border-box',display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',padding:'20px'}},
+    onClose && e('button',{style:{...css.btn('ghost'),padding:'6px 12px',fontSize:12,alignSelf:'flex-start',marginBottom:18},onClick:onClose},'← Back'),
     e('div',{style:{display:'flex',alignItems:'center',gap:10,marginBottom:8}},
       e('div',{style:{width:38,height:38,borderRadius:11,background:'var(--grad)',display:'flex',alignItems:'center',justifyContent:'center',fontSize:18}},'🔩'),
       e('span',{style:{fontSize:26,fontWeight:800,letterSpacing:-.5}},'Fix',e('span',{style:{color:'var(--accent)'}},'It'))
     ),
-    e('p',{style:{color:'var(--muted)',fontSize:13,marginBottom:22}},'AI-powered home repair, on demand'),
+    e('p',{style:{color:reason?'var(--text)':'var(--muted)',fontSize:13,marginBottom:22,textAlign:'center',maxWidth:340,lineHeight:1.5}},reason||'AI-powered home repair, on demand'),
 
     e('div',{style:{...css.card,width:'100%',maxWidth:380}},
       // Login / Signup toggle
@@ -1036,7 +1049,7 @@ function AuthScreen({onAuth}) {
         ['login','signup'].map(m=>e('button',{key:m,onClick:()=>{setMode(m);setErr('');},style:{flex:1,padding:'8px',borderRadius:8,border:'none',fontSize:13,fontWeight:700,cursor:'pointer',fontFamily:'inherit',background:mode===m?'var(--accent)':'transparent',color:mode===m?'#fff':'var(--muted)'}},m==='login'?'Log in':'Sign up'))
       ),
 
-      mode==='signup' && e('div',{style:{display:'flex',background:'var(--surface)',borderRadius:10,padding:3,marginBottom:14}},
+      mode==='signup' && !lockRole && e('div',{style:{display:'flex',background:'var(--surface)',borderRadius:10,padding:3,marginBottom:14}},
         [['homeowner','🏠 Homeowner'],['contractor','🔨 Contractor']].map(([v,lbl])=>e('button',{key:v,onClick:()=>setRole(v),style:{flex:1,padding:'7px',borderRadius:8,border:'none',fontSize:12,fontWeight:700,cursor:'pointer',fontFamily:'inherit',background:role===v?'var(--grad)':'transparent',color:role===v?'#fff':'var(--muted)'}},lbl))
       ),
 
@@ -1069,17 +1082,29 @@ function AuthScreen({onAuth}) {
       e('a',{href:'/terms.html',style:{color:'var(--muted)'}},'Terms'),
       ' & ',
       e('a',{href:'/privacy.html',style:{color:'var(--muted)'}},'Privacy Policy'))
+   )
   );
 }
 
-// ─── Logged-in app shell ──────────────────────────────────────────────────────
-function AppShell({user, onLogout, apiStatus}) {
-  const ws = useWS(String(user.id));
-  const isContractor = user.role==='contractor';
+// ─── App shell (guests and signed-in users) ───────────────────────────────────
+// Tabs that need an account. A guest who taps one is asked to sign up first.
+const GATED_TABS = {
+  chat: 'Create a free account to message contractors.',
+  push: 'Create a free account to get alerts about your repairs.',
+};
+function AppShell({user, onLogout, apiStatus, requireAuth}) {
+  const ws = useWS(user ? String(user.id) : null);
+  const isContractor = !!user && user.role==='contractor';
   const tabs = TABS.filter(t => isContractor
     ? ['dashboard','chat','push'].includes(t.id)
     : ['homeowner','chat','map','push'].includes(t.id));
   const [tab, setTab] = useState(tabs[0].id);
+  // A guest who signs in as a contractor gets a different tab set.
+  useEffect(()=>{ if(!tabs.some(t=>t.id===tab)) setTab(tabs[0].id); },[isContractor]);
+  const pickTab = (id) => {
+    if(!user && GATED_TABS[id]) { requireAuth({mode:'signup', reason:GATED_TABS[id], then:()=>setTab(id)}); return; }
+    setTab(id);
+  };
 
   return e('div',{style:{minHeight:'100vh',background:'var(--bg)',color:'var(--text)',fontFamily:"'DM Sans',system-ui,sans-serif"}},
     e('header',{style:{padding:'16px 20px 0',display:'flex',alignItems:'center',justifyContent:'space-between',maxWidth:500,margin:'0 auto'}},
@@ -1087,7 +1112,10 @@ function AppShell({user, onLogout, apiStatus}) {
         e('div',{style:{width:32,height:32,borderRadius:9,background:'var(--grad)',display:'flex',alignItems:'center',justifyContent:'center',fontSize:16}},'🔩'),
         e('span',{style:{fontSize:20,fontWeight:800,letterSpacing:-.5}},'Fix',e('span',{style:{color:'var(--accent)'}},'It'))
       ),
-      e('div',{style:{display:'flex',gap:10,alignItems:'center'}},
+      !user ? e('div',{style:{display:'flex',gap:8,alignItems:'center'}},
+        e('button',{style:{...css.btn('ghost'),padding:'6px 10px',fontSize:11},onClick:()=>requireAuth({mode:'login'})},'Log in'),
+        e('button',{style:{...css.btn('sm'),background:'var(--grad)',padding:'6px 12px',fontSize:11},onClick:()=>requireAuth({mode:'signup'})},'Sign up')
+      ) : e('div',{style:{display:'flex',gap:10,alignItems:'center'}},
         e('div',{style:{textAlign:'right'}},
           e('div',{style:{fontSize:12,fontWeight:700}},'Hi, '+user.firstName),
           e('div',{style:{fontSize:9,color:apiStatus==='online'?'var(--green)':'var(--muted)',fontWeight:700}},
@@ -1099,7 +1127,7 @@ function AppShell({user, onLogout, apiStatus}) {
 
     e('nav',{style:{maxWidth:500,margin:'14px auto 0',padding:'0 20px'}},
       e('div',{style:{display:'flex',background:'var(--surface)',borderRadius:14,padding:4,gap:2}},
-        tabs.map(t=>e('button',{key:t.id,onClick:()=>setTab(t.id),style:{flex:1,padding:'9px 2px',borderRadius:10,border:'none',fontSize:11,fontWeight:700,cursor:'pointer',fontFamily:'inherit',background:t.id===tab?'var(--grad)':'transparent',color:t.id===tab?'#fff':'var(--muted)',transition:'all .2s',display:'flex',flexDirection:'column',alignItems:'center',gap:2}},
+        tabs.map(t=>e('button',{key:t.id,onClick:()=>pickTab(t.id),style:{flex:1,padding:'9px 2px',borderRadius:10,border:'none',fontSize:11,fontWeight:700,cursor:'pointer',fontFamily:'inherit',background:t.id===tab?'var(--grad)':'transparent',color:t.id===tab?'#fff':'var(--muted)',transition:'all .2s',display:'flex',flexDirection:'column',alignItems:'center',gap:2}},
           e('span',{style:{fontSize:16}},t.label),
           e('span',null,t.name)
         ))
@@ -1107,11 +1135,11 @@ function AppShell({user, onLogout, apiStatus}) {
     ),
 
     e('main',{style:{maxWidth:500,margin:'16px auto 0',padding:'0 20px 60px'}},
-      tab==='homeowner' && e(HomeownerTab,{ws,user}),
-      tab==='chat'      && e(ChatTab,{ws,user}),
+      tab==='homeowner' && e(HomeownerTab,{ws,user,requireAuth}),
+      tab==='chat'      && user && e(ChatTab,{ws,user}),
       tab==='map'       && e(MapTab,{}),
-      tab==='push'      && e(PushTab,{ws}),
-      tab==='dashboard' && e(DashboardTab,{ws,user})
+      tab==='push'      && user && e(PushTab,{ws}),
+      tab==='dashboard' && user && e(DashboardTab,{ws,user})
     )
   );
 }
@@ -1120,6 +1148,9 @@ function App() {
   const [user, setUser] = useState(null);
   const [ready, setReady] = useState(false);
   const [apiStatus, setApiStatus] = useState('checking');
+  // {mode, reason, lockRole, then}: set when something asks the guest to sign in.
+  const [authPrompt, setAuthPrompt] = useState(null);
+  const requireAuth = useCallback((opts)=>setAuthPrompt(opts||{}),[]);
 
   useEffect(()=>{
     if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
@@ -1130,8 +1161,18 @@ function App() {
   },[]);
 
   if(!ready) return e('div',{style:{minHeight:'100vh',background:'var(--bg)',display:'flex',alignItems:'center',justifyContent:'center',color:'var(--muted)',fontFamily:"'DM Sans',sans-serif"}},'Loading…');
-  if(!user) return e(AuthScreen,{onAuth:(u)=>{ setUser(u); setupPush(); }});
-  return e(AppShell,{user, apiStatus, onLogout:auth.logout});
+  return e(React.Fragment,null,
+    e(AppShell,{user, apiStatus, onLogout:auth.logout, requireAuth}),
+    authPrompt && e(AuthScreen,{
+      initialMode:authPrompt.mode, reason:authPrompt.reason, lockRole:authPrompt.lockRole,
+      onClose:()=>setAuthPrompt(null),
+      onAuth:(u)=>{
+        const then = authPrompt.then;
+        setUser(u); setupPush(); setAuthPrompt(null);
+        if(then) setTimeout(()=>then(u),0);   // pick up what the guest was doing
+      },
+    })
+  );
 }
 
 ReactDOM.createRoot(document.getElementById('root')).render(e(App));
