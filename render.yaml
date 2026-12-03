@@ -5,7 +5,7 @@ services:
   - type: web
     name: fixit
     runtime: node
-    plan: free
+    plan: starter
     rootDir: server
     buildCommand: npm install --omit=dev
     startCommand: npm start
@@ -24,4 +24,4 @@ services:
 
 databases:
   - name: fixit-db
-    plan: free
+    plan: basic-256mb
