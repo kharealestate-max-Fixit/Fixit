@@ -22,6 +22,10 @@ services:
       # so people stay logged in across deploys and restarts.
       - key: JWT_SECRET
         generateValue: true
+      # Signs push notifications. Same idea: one value, kept, so phones that
+      # turned alerts on keep getting them after an update.
+      - key: VAPID_PRIVATE_KEY
+        generateValue: true
       # To go fully live later, add these in the Render dashboard
       # (service → Environment): ANTHROPIC_API_KEY, STRIPE_SECRET_KEY,
       # STRIPE_WEBHOOK_SECRET. Left out here so deploy needs no input.

@@ -117,8 +117,15 @@ async function setupPush(userId) {
     }
     const { publicKey } = await api('/api/push/vapid-public-key');
     if (!publicKey) return;
-    const sub = (await reg.pushManager.getSubscription()) ||
-      (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8Array(publicKey) }));
+    const key = urlB64ToUint8Array(publicKey);
+    let sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      // A subscription made under an older server key can no longer be delivered to: replace it.
+      const cur = sub.options && sub.options.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
+      const same = !!cur && cur.length === key.length && cur.every((v, i) => v === key[i]);
+      if (!same) { try { await sub.unsubscribe(); } catch (e) {} sub = null; }
+    }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
     await api('/api/push/subscribe', { method: 'POST', body: { userId, subscription: sub.toJSON ? sub.toJSON() : sub } });
     console.log('[push] subscribed for user', userId);
   } catch (e) {
@@ -152,11 +159,10 @@ function useWS(userId) {
   const attempts = useRef(0);
 
   const connect = useCallback(() => {
-    if (!userId) return;
+    const token = getToken();
+    if (!userId || !token) return;   // live updates are for signed-in users
     try {
-      const token = getToken();
-      const qs = token ? `token=${token}` : `userId=${userId}`;
-      const sock = new WebSocket(`${WS_URL}?${qs}`);
+      const sock = new WebSocket(`${WS_URL}?token=${token}`);
       sock.onopen = () => { setConnected(true); attempts.current=0; console.log('[WS] connected'); };
       sock.onmessage = ev => {
         try {
@@ -381,7 +387,7 @@ function HomeownerTab({ws, user, requireAuth}) {
     e('div',{style:{display:'flex',alignItems:'center',gap:8,marginBottom:16}},
       e('div',{style:{background:'#635BFF',borderRadius:6,padding:'3px 8px',fontSize:12,fontWeight:800,color:'#fff'}},'stripe'),
       e('span',{style:{fontSize:12,color:'var(--muted)'}},'Secure checkout'),
-      e('span',{style:{marginLeft:'auto',fontSize:11,color:'var(--green)'}},'🔒 Connected to real API')
+      e('span',{style:{marginLeft:'auto',fontSize:11,color:'var(--green)'}},'🔒 Encrypted')
     ),
     e('div',{style:{...css.card,marginBottom:14}},
       e('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'center'}},
@@ -430,6 +436,12 @@ function HomeownerTab({ws, user, requireAuth}) {
       progress<35?'📡 Connecting to AI...':progress<65?'🧠 Diagnosing issue...':progress<90?'📍 Finding contractors...':'✅ Building quotes...')
   );
 
+  // Headline price = the cheapest professional repair (what a booking buys),
+  // not a blend of the DIY and pro ranges.
+  const opts = (analysis && analysis.options) || [];
+  const headOpt = opts.find(o=>/pro/i.test(o.difficulty||'')) || opts[0];
+  const headIsPro = !!headOpt && /pro/i.test(headOpt.difficulty||'');
+
   if(step==='results' && analysis) return e('div',null,
     e('div',{style:{...css.card,marginBottom:14,border:`1px solid ${sevColor[analysis.severity]||'var(--border)'}40`}},
       e('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'flex-start',marginBottom:10}},
@@ -438,9 +450,9 @@ function HomeownerTab({ws, user, requireAuth}) {
           e('div',{style:{fontWeight:800,fontSize:17}},analysis.issue),
           e('span',{style:css.badge(sevColor[analysis.severity]||'var(--accent)')},analysis.severity)
         ),
-        (analysis.options&&analysis.options.length) && e('div',{style:{textAlign:'right'}},
-          e('div',{style:{fontSize:11,color:'var(--muted)'}},'Est. Cost'),
-          e('div',{style:{fontWeight:800,fontSize:20,color:'var(--accent)'}},'$',Math.min(...analysis.options.map(o=>o.estimateLow||0)),'–$',Math.max(...analysis.options.map(o=>o.estimateHigh||0)))
+        headOpt && e('div',{style:{textAlign:'right',flexShrink:0,marginLeft:10}},
+          e('div',{style:{fontSize:11,color:'var(--muted)'}},headIsPro?'Pro repair':'Est. cost'),
+          e('div',{style:{fontWeight:800,fontSize:20,color:'var(--accent)',whiteSpace:'nowrap'}},'$',headOpt.estimateLow||0,'–$',headOpt.estimateHigh||0)
         )
       ),
       e('p',{style:{fontSize:13,color:'#a0a0b0',lineHeight:1.5,margin:'10px 0'}},analysis.summary||analysis.description),

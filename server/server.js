@@ -688,9 +688,11 @@ const wss = new WebSocketServer({ server });
 
 wss.on('connection', (sock, req) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
-  // Prefer an authenticated token; fall back to the legacy userId query param.
+  // Only a signed-in user gets a live connection. The old `?userId=` fallback
+  // let anyone listen in as any account, so it is gone.
   const tokenUser = verifyToken(url.searchParams.get('token'));
-  const userId = tokenUser?.id ?? url.searchParams.get('userId') ?? '0';
+  if (!tokenUser) { sock.close(4401, 'authentication required'); return; }
+  const userId = tokenUser.id;
   const uid = String(userId);
 
   if (!wsClients.has(uid)) wsClients.set(uid, new Set());
@@ -733,7 +735,7 @@ async function main() {
     log(C.G, 'UP', `FixIt backend → http://localhost:${PORT}`);
     log(C.B, 'API', `Health: http://localhost:${PORT}/api/health`);
     log(C.B, 'API', `Contractors: http://localhost:${PORT}/api/contractors/nearby?lat=34.052&lng=-118.248`);
-    log(C.Y, 'WS', `WebSocket: ws://localhost:${PORT}?userId=1`);
+    log(C.Y, 'WS', `WebSocket: ws://localhost:${PORT}?token=<login token>`);
     const prov = activeProvider();
     log(prov !== 'mock' ? C.M : C.Y, 'AI', prov === 'gemini' ? 'Vision AI: Google Gemini' : prov === 'claude' ? 'Vision AI: Anthropic Claude' : 'Vision AI: mock (set GEMINI_API_KEY or ANTHROPIC_API_KEY)');
     log(stripeEnabled() ? C.M : C.Y, 'PAY', stripeEnabled() ? 'Stripe: LIVE (real payments + Connect)' : 'Stripe: simulated (set STRIPE_SECRET_KEY)');
